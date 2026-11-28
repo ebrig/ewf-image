@@ -99,7 +99,7 @@ struct ImageInner {
     chunk_in_flight: Mutex<HashMap<u64, Arc<ChunkFlight>>>,
     chunk_cache_capacity_bytes: u64,
     table_page_cache: Mutex<TablePageCache>,
-    statistics: Arc<ReaderStatisticsCollector>,
+    statistics: ReaderStatisticsCollector,
     checksum_errors: Mutex<Vec<SectorRange>>,
     read_zero_chunk_on_error: AtomicBool,
     abort_signaled: AtomicBool,
@@ -112,7 +112,6 @@ struct SegmentFilePool {
     open_order: VecDeque<usize>,
     maximum_open_handles: Option<usize>,
     mode: SegmentFilePoolMode,
-    statistics: Arc<ReaderStatisticsCollector>,
 }
 
 enum SegmentFileHandle {
@@ -163,7 +162,6 @@ impl std::fmt::Debug for SegmentFilePool {
             .field("open_order", &self.open_order)
             .field("maximum_open_handles", &self.maximum_open_handles)
             .field("mode", &self.mode)
-            .field("statistics_enabled", &self.statistics.enabled())
             .finish()
     }
 }
@@ -442,12 +440,9 @@ impl Image {
 
         crate::publication::ensure_no_pending(&paths[0])?;
 
-        let statistics = Arc::new(ReaderStatisticsCollector::new(
-            options.reader_statistics_enabled(),
-        ));
-        let segments =
-            SegmentFilePool::new_path(paths.len(), options.maximum_open_handles(), statistics)?;
-        Self::open_segment_sources(paths, segments, options, password, None, None)
+        let statistics = ReaderStatisticsCollector::new(options.reader_statistics_enabled());
+        let segments = SegmentFilePool::new_path(paths.len(), options.maximum_open_handles())?;
+        Self::open_segment_sources(paths, segments, options, password, None, None, statistics)
     }
 
     // Only the acquisition checkpoint reader may open a sealed prefix whose
@@ -458,9 +453,8 @@ impl Image {
         committed_size: u64,
     ) -> Result<Self> {
         let options = OpenOptions::default().with_chunk_cache_size(1);
-        let statistics = Arc::new(ReaderStatisticsCollector::new(false));
-        let segments =
-            SegmentFilePool::new_path(paths.len(), options.maximum_open_handles(), statistics)?;
+        let statistics = ReaderStatisticsCollector::new(false);
+        let segments = SegmentFilePool::new_path(paths.len(), options.maximum_open_handles())?;
         Self::open_segment_sources(
             paths,
             segments,
@@ -468,6 +462,7 @@ impl Image {
             None,
             None,
             Some((expected_size, committed_size)),
+            statistics,
         )
     }
 
@@ -486,12 +481,10 @@ impl Image {
             ));
         }
 
-        let statistics = Arc::new(ReaderStatisticsCollector::new(
-            options.reader_statistics_enabled(),
-        ));
+        let statistics = ReaderStatisticsCollector::new(options.reader_statistics_enabled());
         let segments =
-            SegmentFilePool::new_readers(readers, options.maximum_open_handles(), statistics)?;
-        Self::open_segment_sources(paths, segments, options, password, None, None)
+            SegmentFilePool::new_readers(readers, options.maximum_open_handles(), &statistics)?;
+        Self::open_segment_sources(paths, segments, options, password, None, None, statistics)
     }
 
     /// Opens explicitly ordered, named positioned sources with default options.
@@ -532,16 +525,22 @@ impl Image {
         if paths.is_empty() {
             return Err(EwfError::NoSegments("empty segment list".into()));
         }
-        let statistics = Arc::new(ReaderStatisticsCollector::new(
-            options.reader_statistics_enabled(),
-        ));
+        let statistics = ReaderStatisticsCollector::new(options.reader_statistics_enabled());
         let readers = sources
             .iter()
             .map(|source| Box::new(source.cursor()) as SuppliedSegmentReader)
             .collect();
         let segments =
-            SegmentFilePool::new_readers(readers, options.maximum_open_handles(), statistics)?;
-        Self::open_segment_sources(paths, segments, options, password, Some(sources), None)
+            SegmentFilePool::new_readers(readers, options.maximum_open_handles(), &statistics)?;
+        Self::open_segment_sources(
+            paths,
+            segments,
+            options,
+            password,
+            Some(sources),
+            None,
+            statistics,
+        )
     }
 
     fn open_segment_sources(
@@ -551,8 +550,8 @@ impl Image {
         password: Option<&EwfPassword>,
         positioned_sources: Option<Vec<SegmentSource>>,
         acquisition_prefix: Option<(u64, u64)>,
+        statistics: ReaderStatisticsCollector,
     ) -> Result<Self> {
-        let statistics = Arc::clone(&segments.statistics);
         let mut ranges = Vec::new();
         let mut section_summaries = Vec::new();
         let mut metadata = EwfMetadata::default();
@@ -589,7 +588,7 @@ impl Image {
         for (segment_index, path) in paths.iter().enumerate() {
             statistics.record_segment_parse();
             let (parsed, encryption_context, observed_encryption_info) = {
-                let file = segments.file_mut(segment_index, path)?;
+                let file = segments.file_mut(segment_index, path, &statistics)?;
                 let encryption_metadata = ewf1::read_xways_encryption(file.as_reader_mut())?;
                 let observed_encryption_info =
                     encryption_metadata.as_ref().map(EncryptionInfo::from_xways);
@@ -1042,6 +1041,7 @@ impl Image {
     /// Returns an error if a segment length cannot be read, the internal segment
     /// pool lock is poisoned, or the total size overflows `u64`.
     pub fn segment_set_size(&self) -> Result<u64> {
+        let stats = &self.inner.statistics;
         let paths = self.inner.info.segment_paths.clone();
         let mut segments = self
             .inner
@@ -1053,7 +1053,7 @@ impl Image {
             size = size
                 .checked_add(
                     segments
-                        .file_mut(segment_index, path)?
+                        .file_mut(segment_index, path, stats)?
                         .as_reader_mut()
                         .segment_len()?,
                 )
@@ -2117,6 +2117,7 @@ impl Image {
         size: u64,
         clamp: bool,
     ) -> Result<Vec<u8>> {
+        let stats = &self.inner.statistics;
         let bounded_size = |length: u64| -> Result<u64> {
             if clamp {
                 let size = size.min(length.saturating_sub(offset));
@@ -2164,7 +2165,7 @@ impl Image {
                         EwfError::Malformed("segment file pool lock poisoned".into())
                     })?;
                 loop {
-                    if let Some(file) = segments.acquire_path_file(segment_index, path)? {
+                    if let Some(file) = segments.acquire_path_file(segment_index, path, stats)? {
                         let length = file.metadata()?.len();
                         break (file, length);
                     }
@@ -2205,9 +2206,11 @@ impl Image {
             .segments
             .lock()
             .map_err(|_| EwfError::Malformed("segment file pool lock poisoned".into()))?;
-        let size = bounded_size(segments.segment_len(segment_index, path)?)?;
+        let size = bounded_size(segments.segment_len(segment_index, path, stats)?)?;
         read_exact_at(
-            segments.file_mut(segment_index, path)?.as_reader_mut(),
+            segments
+                .file_mut(segment_index, path, stats)?
+                .as_reader_mut(),
             offset,
             size,
         )
@@ -2346,11 +2349,7 @@ impl Image {
 }
 
 impl SegmentFilePool {
-    fn new_path(
-        segment_count: usize,
-        maximum_open_handles: Option<usize>,
-        statistics: Arc<ReaderStatisticsCollector>,
-    ) -> Result<Self> {
+    fn new_path(segment_count: usize, maximum_open_handles: Option<usize>) -> Result<Self> {
         validate_maximum_open_handles(maximum_open_handles)?;
         Ok(Self {
             files: (0..segment_count).map(|_| None).collect(),
@@ -2359,14 +2358,13 @@ impl SegmentFilePool {
             open_order: VecDeque::new(),
             maximum_open_handles,
             mode: SegmentFilePoolMode::ReopenFromPath,
-            statistics,
         })
     }
 
     fn new_readers(
         readers: Vec<SuppliedSegmentReader>,
         maximum_open_handles: Option<usize>,
-        statistics: Arc<ReaderStatisticsCollector>,
+        statistics: &ReaderStatisticsCollector,
     ) -> Result<Self> {
         validate_maximum_open_handles(maximum_open_handles)?;
         let segment_count = readers.len();
@@ -2387,7 +2385,6 @@ impl SegmentFilePool {
             open_order: (0..segment_count).collect(),
             maximum_open_handles,
             mode: SegmentFilePoolMode::SuppliedReaders,
-            statistics,
         })
     }
 
@@ -2395,7 +2392,12 @@ impl SegmentFilePool {
         self.maximum_open_handles
     }
 
-    fn segment_len(&mut self, segment_index: usize, path: &Path) -> Result<u64> {
+    fn segment_len(
+        &mut self,
+        segment_index: usize,
+        path: &Path,
+        stats: &ReaderStatisticsCollector,
+    ) -> Result<u64> {
         if let Some(length) = self
             .lengths
             .get(segment_index)
@@ -2405,7 +2407,7 @@ impl SegmentFilePool {
         }
 
         let length = self
-            .file_mut(segment_index, path)?
+            .file_mut(segment_index, path, stats)?
             .as_reader_mut()
             .segment_len()?;
         let cached = self
@@ -2456,7 +2458,12 @@ impl SegmentFilePool {
         Ok(())
     }
 
-    fn file_mut(&mut self, segment_index: usize, path: &Path) -> Result<&mut SegmentFileHandle> {
+    fn file_mut(
+        &mut self,
+        segment_index: usize,
+        path: &Path,
+        stats: &ReaderStatisticsCollector,
+    ) -> Result<&mut SegmentFileHandle> {
         let slot = self
             .files
             .get(segment_index)
@@ -2486,9 +2493,9 @@ impl SegmentFilePool {
             *slot = Some(file);
             self.ever_opened[segment_index] = true;
             if was_opened {
-                self.statistics.record_segment_handle_reopen();
+                stats.record_segment_handle_reopen();
             } else {
-                self.statistics.record_segment_handle_open(1);
+                stats.record_segment_handle_open(1);
             }
         }
         self.mark_used(segment_index);
@@ -2501,6 +2508,7 @@ impl SegmentFilePool {
         &mut self,
         segment_index: usize,
         path: &Path,
+        stats: &ReaderStatisticsCollector,
     ) -> Result<Option<Arc<File>>> {
         if self.mode != SegmentFilePoolMode::ReopenFromPath {
             return Err(EwfError::Malformed(
@@ -2529,9 +2537,9 @@ impl SegmentFilePool {
             }));
             self.ever_opened[segment_index] = true;
             if was_opened {
-                self.statistics.record_segment_handle_reopen();
+                stats.record_segment_handle_reopen();
             } else {
-                self.statistics.record_segment_handle_open(1);
+                stats.record_segment_handle_open(1);
             }
         }
         self.mark_used(segment_index);
@@ -5033,16 +5041,12 @@ mod tests {
             cursor: Cursor::new(vec![0; 128]),
             seek_from_end_calls: Arc::clone(&seek_from_end_calls),
         };
-        let mut pool = SegmentFilePool::new_readers(
-            vec![Box::new(reader)],
-            None,
-            Arc::new(ReaderStatisticsCollector::new(false)),
-        )
-        .unwrap();
+        let stats = ReaderStatisticsCollector::new(false);
+        let mut pool = SegmentFilePool::new_readers(vec![Box::new(reader)], None, &stats).unwrap();
         let path = Path::new("cached-length.E01");
 
-        assert_eq!(pool.segment_len(0, path).unwrap(), 128);
-        assert_eq!(pool.segment_len(0, path).unwrap(), 128);
+        assert_eq!(pool.segment_len(0, path, &stats).unwrap(), 128);
+        assert_eq!(pool.segment_len(0, path, &stats).unwrap(), 128);
         assert_eq!(seek_from_end_calls.load(AtomicOrdering::Relaxed), 1);
     }
 
@@ -5050,17 +5054,27 @@ mod tests {
     fn active_positioned_reads_preserve_the_handle_limit() {
         let first = tempfile::NamedTempFile::new().unwrap();
         let second = tempfile::NamedTempFile::new().unwrap();
-        let mut pool =
-            SegmentFilePool::new_path(2, Some(1), Arc::new(ReaderStatisticsCollector::new(false)))
-                .unwrap();
+        let stats = ReaderStatisticsCollector::new(false);
+        let mut pool = SegmentFilePool::new_path(2, Some(1)).unwrap();
 
-        let active = pool.acquire_path_file(0, first.path()).unwrap().unwrap();
+        let active = pool
+            .acquire_path_file(0, first.path(), &stats)
+            .unwrap()
+            .unwrap();
         assert_eq!(pool.open_count(), 1);
-        assert!(pool.acquire_path_file(1, second.path()).unwrap().is_none());
+        assert!(
+            pool.acquire_path_file(1, second.path(), &stats)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(pool.open_count(), 1);
 
         drop(active);
-        assert!(pool.acquire_path_file(1, second.path()).unwrap().is_some());
+        assert!(
+            pool.acquire_path_file(1, second.path(), &stats)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(pool.open_count(), 1);
     }
 
