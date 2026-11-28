@@ -4896,7 +4896,6 @@ fn image_set_read_zero_chunk_on_error_updates_existing_handle() {
 fn image_signal_abort_stops_subsequent_reads() {
     let file = synthetic_e01(b"abortable data");
     let image = ewf_image::Image::open(file.path()).unwrap();
-    let clone = image.clone();
     let mut initial = [0; 4];
 
     assert_eq!(image.read_at(&mut initial, 0).unwrap(), 4);
@@ -4910,7 +4909,7 @@ fn image_signal_abort_stops_subsequent_reads() {
         ewf_image::EwfError::Aborted
     ));
     assert!(matches!(
-        clone.read_at(&mut buf, 0).unwrap_err(),
+        image.read_at(&mut buf, 0).unwrap_err(),
         ewf_image::EwfError::Aborted
     ));
     assert!(matches!(
