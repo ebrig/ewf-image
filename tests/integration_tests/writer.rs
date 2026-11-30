@@ -2766,7 +2766,7 @@ fn writer_emits_ewf2_pattern_fill_chunks_for_repeated_data() {
         u32::from_le_bytes(table[44..48].try_into().unwrap()),
         0x0000_0005
     );
-    assert_eq!(ewf2_section_data(&bytes, 0x03), []);
+    assert_eq!(ewf2_section_data(&bytes, 0x03), &[] as &[u8; 0]);
 }
 
 #[test]
@@ -5026,8 +5026,8 @@ fn writer_finishes_split_e01_to_supplied_segment_writers() {
     assert_eq!(result.segment_paths, vec![first.clone(), second.clone()]);
     assert_eq!(result.logical_size, data.len() as u64);
     assert_eq!(result.chunk_count, 2);
-    assert_ne!(first_output, []);
-    assert_ne!(second_output, []);
+    assert_ne!(first_output, [0; 0]);
+    assert_ne!(second_output, [0; 0]);
     let expected_segment_set_size = u64::try_from(first_output.len() + second_output.len())
         .expect("segment output sizes fit u64");
 
