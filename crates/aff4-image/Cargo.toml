@@ -52,13 +52,5 @@ missing_docs = "deny"
 libc = { version = "0.2", optional = true }
 
 [[test]]
-name = "writer"
-required-features = ["write"]
-
-[[test]]
-name = "collection"
-required-features = ["write"]
-
-[[test]]
-name = "collection_limits"
+name = "writing"
 required-features = ["write"]
