@@ -168,6 +168,10 @@ impl Seek for ImageCursor {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.seek_position(pos)
     }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        Ok(self.position)
+    }
 }
 
 impl SingleFileCursor {
