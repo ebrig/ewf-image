@@ -12,7 +12,6 @@ description = "Pure-Rust library for reading and writing EWF/E01 forensic disk i
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/ebrig/ewf-image"
-homepage = "https://github.com/ebrig/ewf-image"
 documentation = "https://docs.rs/ewf-image"
 keywords = ["ewf", "e01", "forensics", "image", "evidence"]
 categories = ["parser-implementations", "filesystem"]

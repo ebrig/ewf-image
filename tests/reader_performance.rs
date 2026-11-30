@@ -162,11 +162,7 @@ fn reader_statistics_are_optional_and_shared_with_cache_information() {
     image.read_at(&mut second, 0).unwrap();
     let _cursor = image.cursor();
 
-    let statistics = image
-        .clone()
-        .reader_statistics()
-        .unwrap()
-        .saturating_delta(opened);
+    let statistics = image.reader_statistics().unwrap().saturating_delta(opened);
     assert_eq!(first, second);
     assert_eq!(first[0], expected[0]);
     assert_eq!(statistics.cursors_created(), 1);
