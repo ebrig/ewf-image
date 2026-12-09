@@ -491,16 +491,13 @@ fn parse_single_files_data(
         ));
     }
 
-    let mut category_index = 1;
+    let record_index = 1;
 
-    let (record_size, next_category_index) = parse_record_category(&lines, category_index)?;
-    category_index = next_category_index;
-    let (permission_groups, next_category_index) =
-        parse_permission_groups_category(&lines, category_index)?;
-    category_index = next_category_index;
-    let (sources, next_category_index) = parse_sources_category(&lines, category_index)?;
-    category_index = next_category_index;
-    let (subjects, entry_index) = parse_subjects_category(&lines, category_index)?;
+    let (record_size, permission_index) = parse_record_category(&lines, record_index)?;
+    let (permission_groups, source_index) =
+        parse_permission_groups_category(&lines, permission_index)?;
+    let (sources, subject_index) = parse_sources_category(&lines, source_index)?;
+    let (subjects, entry_index) = parse_subjects_category(&lines, subject_index)?;
 
     require_category_at(&lines, entry_index, "entry", "entry category")?;
     let types_line_index = entry_index
@@ -543,10 +540,20 @@ fn parse_single_files_data(
         cursor,
         "EWF2 single files entry category terminator",
     )?;
-    if !invalid_utf16_lines.is_empty() {
-        return Err(EwfError::Malformed(
-            "single files data has invalid UTF-16 outside an entry name".into(),
-        ));
+    if let Some((&line_index, raw)) = invalid_utf16_lines.iter().next() {
+        return Err(EwfError::Malformed(format_invalid_utf16_data_error(
+            &lines,
+            line_index,
+            raw,
+            &CatalogCategoryLayout {
+                record: record_index,
+                permission: permission_index,
+                source: source_index,
+                subject: subject_index,
+                entry: entry_index,
+                entry_terminator: cursor,
+            },
+        )));
     }
     Ok((
         SingleFilesInfo {
@@ -1060,6 +1067,81 @@ fn decode_utf16le_lines(data: &[u8]) -> Result<DecodedUtf16Lines> {
     })
 }
 
+struct CatalogCategoryLayout {
+    record: usize,
+    permission: usize,
+    source: usize,
+    subject: usize,
+    entry: usize,
+    entry_terminator: usize,
+}
+
+fn format_invalid_utf16_data_error(
+    lines: &[String],
+    line_index: usize,
+    raw: &[u16],
+    layout: &CatalogCategoryLayout,
+) -> String {
+    let (category, types_line_index) = if line_index == 0 {
+        ("header", None)
+    } else if line_index < layout.permission {
+        ("rec", Some(layout.record + 1))
+    } else if line_index < layout.source {
+        ("perm", Some(layout.permission + 2))
+    } else if line_index < layout.subject {
+        ("srce", Some(layout.source + 2))
+    } else if line_index < layout.entry {
+        ("sub", Some(layout.subject + 2))
+    } else if line_index <= layout.entry_terminator {
+        ("entry", Some(layout.entry + 2))
+    } else {
+        ("trailing", None)
+    };
+
+    if category == "trailing" {
+        return format!(
+            "single files data has invalid UTF-16 outside an entry name (line {line_index}, trailing)"
+        );
+    }
+
+    let column_label = invalid_utf16_column_label(
+        raw,
+        types_line_index
+            .and_then(|index| lines.get(index))
+            .map(String::as_str),
+    );
+    format!(
+        "single files data has invalid UTF-16 outside an entry name (line {line_index}, category {category}, {column_label})"
+    )
+}
+
+fn invalid_utf16_column_label(raw: &[u16], types_line: Option<&str>) -> String {
+    let types: Vec<&str> = types_line
+        .map(|line| line.split('\t').collect())
+        .unwrap_or_default();
+    let Some(column_index) = raw
+        .split(|unit| *unit == u16::from(b'\t'))
+        .position(|field| String::from_utf16(field).is_err())
+    else {
+        return "unknown column".to_owned();
+    };
+    format_column_label(types.get(column_index).copied(), column_index)
+}
+
+fn format_column_label(column_type: Option<&str>, column_index: usize) -> String {
+    if let Some(name) = column_type
+        && !name.is_empty()
+        && name.len() <= 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        format!("column '{name}'")
+    } else {
+        format!("column #{column_index}")
+    }
+}
+
 fn parse_entry(
     lines: &[String],
     types: &[&str],
@@ -1093,17 +1175,18 @@ fn parse_entry(
         for (index, field) in raw.split(|unit| *unit == u16::from(b'\t')).enumerate() {
             if String::from_utf16(field).is_err() {
                 if types.get(index) != Some(&"n") || entry.name_utf16.is_some() {
-                    return Err(EwfError::Malformed(
-                        "single files entry has invalid UTF-16 outside its name".into(),
-                    ));
+                    let column = format_column_label(types.get(index).copied(), index);
+                    return Err(EwfError::Malformed(format!(
+                        "single files entry has invalid UTF-16 outside its name (line {value_line_index}, {column})"
+                    )));
                 }
                 entry.name_utf16 = Some(field.to_vec());
             }
         }
         if entry.name_utf16.is_none() {
-            return Err(EwfError::Malformed(
-                "single files entry has invalid UTF-16 outside its name".into(),
-            ));
+            return Err(EwfError::Malformed(format!(
+                "single files entry has invalid UTF-16 outside its name (line {value_line_index})"
+            )));
         }
     }
 

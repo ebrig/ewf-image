@@ -6991,11 +6991,44 @@ fn image_rejects_unpaired_utf16_outside_entry_name() {
     let file = synthetic_l01_with_ltree(b"payload", &catalog);
 
     let error = ewf_image::Image::open(file.path()).unwrap_err();
+    let message = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("invalid UTF-16 outside its name")
+        message.contains("invalid UTF-16 outside its name"),
+        "{message}"
     );
+    assert!(message.contains("column 'p'"), "{message}");
+}
+
+#[test]
+fn image_reports_location_for_unpaired_utf16_in_non_entry_and_trailing_lines() {
+    let mut catalog = single_files_stream_with_metadata_tables();
+    let needle = utf16le("Administrators");
+    let offset = catalog
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    catalog[offset..offset + 2].copy_from_slice(&0xd83d_u16.to_le_bytes());
+    let file = synthetic_l01_with_ltree(b"payload", &catalog);
+
+    let message = ewf_image::Image::open(file.path()).unwrap_err().to_string();
+    assert!(
+        message.contains("invalid UTF-16 outside an entry name"),
+        "{message}"
+    );
+    assert!(message.contains("category perm"), "{message}");
+    assert!(message.contains("column 'n'"), "{message}");
+
+    let mut trailing = single_files_stream_with_single_extent(0, 7);
+    trailing.extend_from_slice(&0xd800_u16.to_le_bytes());
+    let trailing_file = synthetic_l01_with_ltree(b"payload", &trailing);
+    let trailing_message = ewf_image::Image::open(trailing_file.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        trailing_message.contains("invalid UTF-16 outside an entry name"),
+        "{trailing_message}"
+    );
+    assert!(trailing_message.contains("trailing"), "{trailing_message}");
 }
 
 #[test]

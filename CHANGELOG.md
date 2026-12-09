@@ -8,6 +8,8 @@ code written for 0.4.0. See
 
 - Strip EWF2 `SingleFilesData` (`0x20`) alignment padding and validate/strip
   its trailing Adler-32 checksum before UTF-16LE catalog decoding.
+- Include line, category, and column location in single-files catalog invalid
+  UTF-16 error messages without exposing field values.
 
 ## 0.6.4 - 2026-11-23
 
