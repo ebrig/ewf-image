@@ -7189,6 +7189,138 @@ fn lx01_preserves_declared_media_size_when_catalog_describes_a_shorter_file_span
     assert!(decoded[payload.len()..].iter().all(|&byte| byte == 0));
 }
 
+fn synthetic_lx01_trailing_single_files_data(
+    data: &[u8],
+    single_files_section: &[u8],
+    padding_size: u32,
+) -> NamedTempFile {
+    let chunk_size = 32_768_usize;
+    let compressed = compressed_chunk(data, chunk_size);
+    let device_info = utf16le("2\nmain\nb\tsc\tts\tdt\n512\t64\t64\tl\n\n");
+    let table_data_size = 20 + 12 + 16 + 4 + 12;
+
+    let device_data_offset = 32_usize;
+    let device_desc_offset = device_data_offset + device_info.len();
+    let sectors_data_offset = device_desc_offset + 64;
+    let sectors_desc_offset = sectors_data_offset + compressed.len();
+    let table_data_offset = sectors_desc_offset + 64;
+    let table_desc_offset = table_data_offset + table_data_size;
+    let single_files_data_offset = table_desc_offset + 64;
+    let single_files_desc_offset = single_files_data_offset + single_files_section.len();
+    let done_desc_offset = single_files_desc_offset + 64;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&LEF2_SIGNATURE);
+    bytes.push(2);
+    bytes.push(1);
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&[0xab; 16]);
+
+    bytes.extend_from_slice(&device_info);
+    bytes.extend_from_slice(&ewf2_desc(0x01, device_info.len() as u64, 0));
+    bytes.extend_from_slice(&compressed);
+    bytes.extend_from_slice(&ewf2_desc(
+        0x03,
+        compressed.len() as u64,
+        device_desc_offset as u64,
+    ));
+
+    let mut table_header = [0; 20];
+    table_header[0..8].copy_from_slice(&0_u64.to_le_bytes());
+    table_header[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&table_header);
+    bytes.extend_from_slice(&[0; 12]);
+    let mut entry = [0; 16];
+    entry[0..8].copy_from_slice(&(sectors_data_offset as u64).to_le_bytes());
+    entry[8..12].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    entry[12..16].copy_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&entry);
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&[0; 12]);
+    let mut table_desc = ewf2_desc(0x04, table_data_size as u64, sectors_desc_offset as u64);
+    table_desc[28..32].copy_from_slice(&24_u32.to_le_bytes());
+    bytes.extend_from_slice(&table_desc);
+
+    bytes.extend_from_slice(single_files_section);
+    let mut single_files_desc =
+        ewf2_desc_with_integrity_hash(0x20, single_files_section, table_desc_offset as u64);
+    single_files_desc[28..32].copy_from_slice(&padding_size.to_le_bytes());
+    bytes.extend_from_slice(&single_files_desc);
+    bytes.extend_from_slice(&ewf2_desc(0x0f, 0, single_files_desc_offset as u64));
+
+    assert_eq!(bytes.len(), done_desc_offset + 64);
+    write_temp_with_suffix(".Lx01", &bytes)
+}
+
+#[test]
+fn lx01_reads_trailing_single_files_with_surrogate_adler32_and_padding() {
+    let payload = b"payload";
+    let (file_name, catalog) = (1_usize..2000)
+        .find_map(|len| {
+            let name = format!("report-{}.bin", "x".repeat(len));
+            let mut lines = default_single_files_prefix();
+            lines.extend([
+                "entry".to_owned(),
+                "0\t1".to_owned(),
+                "id\tp\tn\tls\tbe".to_owned(),
+                "26\t1".to_owned(),
+                "1\td\troot\t0\t".to_owned(),
+                "26\t0".to_owned(),
+                format!("2\tf\t{name}\t{}\t1 0 {:x}", payload.len(), payload.len()),
+                String::new(),
+            ]);
+            let mut bytes = vec![0xff, 0xfe];
+            bytes.extend_from_slice(&utf16le_lines(lines));
+            let cksum = adler32(&bytes).to_le_bytes();
+            let units = [
+                u16::from_le_bytes([cksum[0], cksum[1]]),
+                u16::from_le_bytes([cksum[2], cksum[3]]),
+            ];
+            String::from_utf16(&units).is_err().then_some((name, bytes))
+        })
+        .expect("should find a catalog whose Adler-32 contains an unpaired UTF-16 surrogate");
+
+    let mut section = catalog.clone();
+    section.extend_from_slice(&adler32(&catalog).to_le_bytes());
+    let padding_size = 8_u32;
+    section.resize(section.len() + padding_size as usize, 0);
+
+    let file = synthetic_lx01_trailing_single_files_data(payload, &section, padding_size);
+    let image = ewf_image::Image::open(file.path()).unwrap();
+    let entry = image.file_entry_by_path(&file_name).unwrap().unwrap();
+    let mut content = vec![0; payload.len()];
+    assert_eq!(
+        image.read_single_file_at(entry, &mut content, 0).unwrap(),
+        payload.len()
+    );
+    assert_eq!(content, payload);
+}
+
+#[test]
+fn lx01_rejects_trailing_single_files_with_corrupt_adler32_trailer() {
+    let payload = b"payload";
+    let mut catalog = vec![0xff, 0xfe];
+    catalog.extend_from_slice(&single_files_stream_with_single_extent(
+        0,
+        payload.len() as u64,
+    ));
+    let corrupt_cksum = adler32(&catalog) ^ 1;
+    let mut section = catalog;
+    section.extend_from_slice(&corrupt_cksum.to_le_bytes());
+    let padding_size = 8_u32;
+    section.resize(section.len() + padding_size as usize, 0);
+
+    let file = synthetic_lx01_trailing_single_files_data(payload, &section, padding_size);
+    let error = ewf_image::Image::open(file.path()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("EWF2 single files data checksum mismatch"),
+        "unexpected error: {error}"
+    );
+}
+
 #[test]
 fn image_open_parses_ewf2_single_files_entry_tree() {
     let file = synthetic_lx01_leading_single_files_data(b"single tree");

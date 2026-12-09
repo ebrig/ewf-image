@@ -6,6 +6,9 @@ code written for 0.4.0. See
 
 ## Unreleased
 
+- Strip EWF2 `SingleFilesData` (`0x20`) alignment padding and validate/strip
+  its trailing Adler-32 checksum before UTF-16LE catalog decoding.
+
 ## 0.6.4 - 2026-11-23
 
 - Read final uncompressed EnCase Lx01 chunks with zero sector padding,

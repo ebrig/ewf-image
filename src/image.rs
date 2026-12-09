@@ -3453,7 +3453,8 @@ fn parse_ewf2_segment(
             }
             ewf2::SectionType::SingleFilesData => {
                 let data = read_exact_at(file, section.data_offset, section.data_size)?;
-                let (catalog, record_size) = parse_ewf2_single_files_data(&data, header.logical)?;
+                let payload = ewf2_single_files_payload(&data, section)?;
+                let (catalog, record_size) = parse_ewf2_single_files_data(payload, header.logical)?;
                 merge_single_files(&mut single_files, Some(catalog))?;
                 ewf2_catalog_record_size = record_size;
             }
@@ -4010,6 +4011,42 @@ fn parse_ewf1_ltree_data(data: &[u8]) -> Result<SingleFilesInfo> {
         return Err(EwfError::Malformed("EWF1 ltree text MD5 mismatch".into()));
     }
     parse_ewf1_single_files_data(text)
+}
+
+fn ewf2_single_files_payload<'a>(data: &'a [u8], section: &Ewf2Section) -> Result<&'a [u8]> {
+    const UTF16LE_LF: [u8; 2] = [0x0a, 0x00];
+    const UTF16LE_LF_LF: [u8; 4] = [0x0a, 0x00, 0x0a, 0x00];
+    const UTF16LE_CRLF_CRLF: [u8; 8] = [0x0d, 0x00, 0x0a, 0x00, 0x0d, 0x00, 0x0a, 0x00];
+
+    let unpadded = match section.layout {
+        Ewf2SectionLayout::TrailingDescriptor => {
+            let padding = usize::try_from(section.desc.padding_size).map_err(|_| {
+                EwfError::Malformed("EWF2 single files padding size does not fit usize".into())
+            })?;
+            let unpadded_len = data.len().checked_sub(padding).ok_or_else(|| {
+                EwfError::Malformed("EWF2 single files padding size exceeds section".into())
+            })?;
+            &data[..unpadded_len]
+        }
+        Ewf2SectionLayout::LeadingDescriptor => data,
+    };
+
+    // EnCase writes a 4-byte little-endian Adler-32 trailer after the UTF-16LE
+    // catalog terminator and before alignment padding, while ewf-image's writer
+    // omits both.
+    if let Some((payload, trailer)) = unpadded.split_last_chunk::<4>()
+        && (payload.ends_with(&UTF16LE_LF_LF) || payload.ends_with(&UTF16LE_CRLF_CRLF))
+    {
+        let stored = u32::from_le_bytes(*trailer);
+        if stored == adler32(payload) {
+            return Ok(payload);
+        }
+        if !unpadded.ends_with(&UTF16LE_LF) {
+            validate_adler32_checksum_value(stored, payload, "EWF2 single files data")?;
+        }
+    }
+
+    Ok(unpadded)
 }
 
 fn parse_ewf2_single_files_aux_u64_table(data: &[u8], label: &str) -> Result<Vec<u64>> {
